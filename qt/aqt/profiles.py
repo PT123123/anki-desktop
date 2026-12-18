@@ -724,6 +724,40 @@ create table if not exists profiles
     def set_periodic_sync_media_minutes(self, val: int) -> None:
         self.profile["autoSyncMediaMinutes"] = val
 
+    # fork feature: periodic background collection sync / tray residency / autostart
+
+    def periodic_collection_sync_minutes(self) -> int:
+        return self.profile.get("periodicCollectionSyncMinutes", 0)
+
+    def set_periodic_collection_sync_minutes(self, val: int) -> None:
+        self.profile["periodicCollectionSyncMinutes"] = val
+
+    def close_to_tray(self) -> bool:
+        return self.profile.get("closeToTray", False)
+
+    def set_close_to_tray(self, val: bool) -> None:
+        self.profile["closeToTray"] = val
+
+    def launch_at_startup(self) -> bool:
+        return self.profile.get("launchAtStartup", False)
+
+    def set_launch_at_startup(self, val: bool) -> None:
+        self.profile["launchAtStartup"] = val
+
+    def native_deck_browser(self) -> bool:
+        "fork: render the deck list with a native QTreeWidget instead of HTML."
+        return self.profile.get("nativeDeckBrowser", True)
+
+    def set_native_deck_browser(self, val: bool) -> None:
+        self.profile["nativeDeckBrowser"] = val
+
+    def native_toolbars(self) -> bool:
+        "fork: render the top toolbar / bottom bar with native widgets."
+        return self.profile.get("nativeToolbars", False)
+
+    def set_native_toolbars(self, val: bool) -> None:
+        self.profile["nativeToolbars"] = val
+
     def show_browser_table_tooltips(self) -> bool:
         return self.profile.get("browserTableTooltips", True)
 

@@ -178,7 +178,21 @@ class Reviewer:
             return
         self.mw.setStateShortcuts(self._shortcutKeys())  # type: ignore
         self.web.set_bridge_command(self._linkHandler, self)
-        self.bottom.web.set_bridge_command(self._linkHandler, ReviewerBottomBar(self))
+        if not self.mw.pm.native_toolbars():
+            self.bottom.web.set_bridge_command(
+                self._linkHandler, ReviewerBottomBar(self)
+            )
+        else:
+            # fork: rebuild the static native bottom row for this session
+            self.mw.nativeBottom.set_link_handler(self._linkHandler)
+            if self.card is not None:
+                self.mw.nativeBottom.review_static(
+                    edit_label=tr.studying_edit(),
+                    edit_tip=tr.actions_shortcut_key(val="E"),
+                    more_label=tr.studying_more(),
+                    more_tip=tr.actions_shortcut_key(val="M"),
+                    initial_seconds=self.card.time_taken() // 1000,
+                )
         self._state_mutation_js = self.mw.col.get_config("cardStateCustomizer")
         self._reps = None
         self._refresh_needed = RefreshNeeded.QUEUES
@@ -354,6 +368,16 @@ class Reviewer:
         self.web.allow_drops = True
         self.web.eval("_blockDefaultDragDropBehavior();")
         # show answer / ease buttons
+        if self.mw.pm.native_toolbars():
+            # fork: native bottom bar builds its static row lazily
+            self.mw.nativeBottom.review_static(
+                edit_label=tr.studying_edit(),
+                edit_tip=tr.actions_shortcut_key(val="E"),
+                more_label=tr.studying_more(),
+                more_tip=tr.actions_shortcut_key(val="M"),
+                initial_seconds=self.card.time_taken() // 1000,
+            )
+            return
         self.bottom.web.stdHtml(
             self._bottomHTML(),
             css=["css/toolbar-bottom.css", "css/reviewer-bottom.css"],

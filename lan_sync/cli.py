@@ -76,6 +76,10 @@ def build_parser() -> argparse.ArgumentParser:
     addon.add_argument("--anki-desktop", type=Path, default=None,
                        help="仓库根，默认取当前 lan_sync 的上级目录")
 
+    autostart = sub.add_parser("autostart",
+                               help="注册/注销 serve 守护的 Windows 开机自启")
+    autostart.add_argument("action", choices=["on", "off"])
+
     return parser
 
 
@@ -302,6 +306,29 @@ def cmd_addon_install(args) -> int:
     return 0
 
 
+def cmd_autostart(args) -> int:
+    """把 `serve` 守护写进/移出 HKCU Run(独立于 Anki GUI 的条目)。
+
+    Run 条目启动时工作目录不可控,所以用 `cmd /c cd /d` 先切到仓库根再起模块;
+    集合路径取当下这次调用的实参,守护端沿用同一套 rslib 锁语义(Anki 开着库
+    时轮次自愈跳过)。
+    """
+    from .autostart import update
+
+    if args.action == "on":
+        repo_root = Path(__file__).resolve().parent.parent
+        python = Path(sys.executable).resolve()
+        collection = Path(args.collection).resolve()
+        command = (f'cmd /c cd /d "{repo_root}" && '
+                   f'"{python}" -m lan_sync serve --collection "{collection}"')
+        update(command)
+        _print({"registered": True, "command": command})
+    else:
+        update(None)
+        _print({"registered": False})
+    return 0
+
+
 def cmd_serve(args) -> int:
     engine = _engine(args)
     engine.set_cfg("enabled", True)
@@ -347,6 +374,7 @@ COMMANDS = {
     "v1": cmd_v1,
     "config": cmd_config,
     "addon-install": cmd_addon_install,
+    "autostart": cmd_autostart,
     "serve": cmd_serve,
 }
 

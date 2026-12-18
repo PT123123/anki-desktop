@@ -16,6 +16,7 @@ from anki.collection import OpChanges
 from anki.utils import is_mac
 from aqt import AnkiQt
 from aqt.ankihub import ankihub_login, ankihub_logout
+from aqt.autostart import update_autostart
 from aqt.operations.collection import set_preferences
 from aqt.profiles import VideoDriver
 from aqt.qt import *
@@ -34,6 +35,17 @@ from aqt.utils import (
     tr,
 )
 from aqt.webview import AnkiWebView, AnkiWebViewKind
+
+# fork: minutes between unattended collection syncs; combo index maps 1:1
+SYNC_FREQUENCY_MINUTES = (0, 15, 30, 60, 180, 360)
+SYNC_FREQUENCY_LABELS = (
+    "后台同步:关闭",
+    "后台同步:每 15 分钟",
+    "后台同步:每 30 分钟",
+    "后台同步:每 1 小时",
+    "后台同步:每 3 小时",
+    "后台同步:每 6 小时",
+)
 
 
 class Preferences(QDialog):
@@ -234,6 +246,22 @@ class Preferences(QDialog):
         )
         self.form.custom_sync_url.setText(self.mw.pm.custom_sync_url())
         self.form.network_timeout.setValue(self.mw.pm.network_timeout())
+        # fork: periodic collection sync / tray residency / autostart
+        # (texts set here because the widgets carry no Fluent keys)
+        frequency = self.form.collectionSyncFrequency
+        frequency.clear()
+        for label in SYNC_FREQUENCY_LABELS:
+            frequency.addItem(label)
+        minutes = self.mw.pm.periodic_collection_sync_minutes()
+        self.form.collectionSyncFrequency.setCurrentIndex(
+            SYNC_FREQUENCY_MINUTES.index(minutes)
+            if minutes in SYNC_FREQUENCY_MINUTES
+            else 0
+        )
+        self.form.closeToTray.setChecked(self.mw.pm.close_to_tray())
+        self.form.closeToTray.setText("关闭窗口时驻留系统托盘(继续自动同步)")
+        self.form.launchAtStartup.setChecked(self.mw.pm.launch_at_startup())
+        self.form.launchAtStartup.setText("开机自启动")
 
         self.form.check_for_updates.setChecked(self.mw.pm.check_for_updates())
         qconnect(self.form.check_for_updates.stateChanged, self.mw.pm.set_update_check)
@@ -324,6 +352,16 @@ class Preferences(QDialog):
             self.mw.col.mod_schema(check=False)
         self.mw.pm.set_custom_sync_url(self.form.custom_sync_url.text())
         self.mw.pm.set_network_timeout(self.form.network_timeout.value())
+        # fork: periodic collection sync / tray residency / autostart
+        minutes = SYNC_FREQUENCY_MINUTES[
+            self.form.collectionSyncFrequency.currentIndex()
+        ]
+        self.mw.pm.set_periodic_collection_sync_minutes(minutes)
+        close_to_tray = self.form.closeToTray.isChecked()
+        self.mw.pm.set_close_to_tray(close_to_tray)
+        self.mw.pm.set_launch_at_startup(self.form.launchAtStartup.isChecked())
+        self.mw.on_close_to_tray_changed(close_to_tray)
+        update_autostart(self.form.launchAtStartup.isChecked())
 
     # Global preferences
     ######################################################################
@@ -332,6 +370,22 @@ class Preferences(QDialog):
         "Setup options global to all profiles."
         self.form.reduce_motion.setChecked(self.mw.pm.reduce_motion())
         qconnect(self.form.reduce_motion.stateChanged, self.mw.pm.set_reduce_motion)
+
+        # fork: native deck browser toggle (text set here: no Fluent key)
+        self.form.nativeDeckBrowser = QCheckBox(
+            self.form.reduce_motion.parentWidget()
+        )
+        self.form.nativeDeckBrowser.setText("牌组列表使用原生控件(实验)")
+        self.form.nativeDeckBrowser.setChecked(self.mw.pm.native_deck_browser())
+        self.form.reduce_motion.parentWidget().layout().addWidget(
+            self.form.nativeDeckBrowser
+        )
+        qconnect(
+            self.form.nativeDeckBrowser.stateChanged,
+            lambda state: self.mw.pm.set_native_deck_browser(
+                state == Qt.CheckState.Checked.value
+            ),
+        )
 
         self.form.minimalist_mode.setChecked(self.mw.pm.minimalist_mode())
         qconnect(self.form.minimalist_mode.stateChanged, self.mw.pm.set_minimalist_mode)

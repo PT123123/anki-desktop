@@ -67,6 +67,29 @@ def test_old_protocol_rejected():
     assert exc.value.code == "old_protocol"
 
 
+@pytest.mark.parametrize("version", [
+    "Infinity", "-Infinity", "NaN",  # json.loads 认这三个字面量，int() 见到它们直接抛
+    '"2"', "2.5",  # 字符串和小数不是线格式里的整数版本，int() 会静默收下来
+    "true", "false", "null",  # bool 和 None 同样不是整数版本
+])
+def test_non_integer_version_is_bad_format(version):
+    """摄像头会扫到任意码：非整数的 `v` 只能成 bad_format，不能让解析异常逸出。"""
+    body = ('{"t":"%s","v":%s,"id":"%s","nk":"desktop","nm":"N",'
+            '"h":"192.168.1.20","p":5600,"c":"123456"}') % (
+        pairqr.PAIR_QR_MAGIC, version, ID)
+    with pytest.raises(PairQrError) as exc:
+        decode_ticket(f"{pairqr.PAIR_QR_MAGIC} {body}")
+    assert exc.value.code == "bad_format"
+
+
+def test_absent_port_falls_back_to_the_default():
+    """缺 `p` 用默认端口是刻意的宽松；有 `p` 但不是整数才拒（见上面的 bad_port）。"""
+    body = ('{"t":"%s","v":2,"id":"%s","nk":"desktop","nm":"N",'
+            '"h":"192.168.1.20","c":"123456"}') % (pairqr.PAIR_QR_MAGIC, ID)
+    t = decode_ticket(f"{pairqr.PAIR_QR_MAGIC} {body}")
+    assert t.port == pairqr._DEFAULT_PORT == 5600
+
+
 @pytest.mark.parametrize("field,value,code", [
     ("c", "12345", "bad_code"),          # 5 位不是 6 位
     ("c", "abcdef", "bad_code"),
@@ -75,6 +98,9 @@ def test_old_protocol_rejected():
     ("h", "127.0.0.1", "bad_address"),    # 回环
     ("id", "", "bad_id"),
     ("p", 70000, "bad_port"),
+    ("p", "5600", "bad_port"),   # 线格式里没有字符串端口
+    ("p", True, "bad_port"),     # int(True)==1，过去会被当成端口 1 收下
+    ("p", 5600.5, "bad_port"),   # 小数端口同理
 ])
 def test_decode_rejects_unsafe_or_malformed(field, value, code):
     good = {"t": pairqr.PAIR_QR_MAGIC, "v": 2, "id": ID, "nk": "desktop",

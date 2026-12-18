@@ -108,7 +108,13 @@ def decode_ticket(text: str) -> Ticket:
         raise PairQrError("bad_format", "票据载荷不是对象")
     if data.get("t") != PAIR_QR_MAGIC:
         raise PairQrError("bad_format", "票据类型标记不匹配")
-    if int(data.get("v", 0)) < PAIR_QR_PROTOCOL:
+    # This field is part of the wire format and is emitted as a JSON integer. Coercing
+    # strings, floats, or booleans with int() can accept malformed tickets (and Infinity
+    # raises OverflowError), so reject anything that is not an actual JSON integer.
+    version = data.get("v", 0)
+    if type(version) is not int:
+        raise PairQrError("bad_format", "票据协议版本非法")
+    if version < PAIR_QR_PROTOCOL:
         raise PairQrError("old_protocol", "对端协议版本过旧")
 
     device_id = str(data.get("id", ""))
@@ -123,10 +129,15 @@ def decode_ticket(text: str) -> Ticket:
     if not is_site_local_ipv4(host):
         raise PairQrError("bad_address", "对端地址不是可用的内网 IPv4")
 
-    try:
-        port = int(data.get("p") or _DEFAULT_PORT)
-    except (TypeError, ValueError) as exc:
-        raise PairQrError("bad_port", "端口非法") from exc
+    # Same rule as `v`: the port is a JSON integer on the wire, so `true`, `"5600"` or `5600.5`
+    # is a malformed ticket, not a port. An absent `p` still means the default port.
+    raw_port = data.get("p")
+    if raw_port is None:
+        port = _DEFAULT_PORT
+    elif type(raw_port) is not int:
+        raise PairQrError("bad_port", "端口不是整数")
+    else:
+        port = raw_port
     if not 1 <= port <= 65535:
         raise PairQrError("bad_port", f"端口超出范围: {port}")
 

@@ -279,10 +279,28 @@ class Toolbar:
     def __init__(self, mw: aqt.AnkiQt, web: AnkiWebView) -> None:
         self.mw = mw
         self.web = web
+        self._native = None
         self.link_handlers: dict[str, Callable] = {
             "study": self._studyLinkHandler,
         }
         self.web.requiresCol = False
+
+    # fork: native top bar helpers ##########################################
+
+    def native_links(self) -> list[tuple[str, str, str]]:
+        return [
+            ("decks", tr.actions_decks(), tr.actions_shortcut_key(val="D")),
+            ("add", tr.actions_add(), tr.actions_shortcut_key(val="A")),
+            ("browse", tr.qt_misc_browse(), tr.actions_shortcut_key(val="B")),
+            ("stats", tr.qt_misc_stats(), tr.actions_shortcut_key(val="T")),
+            ("sync", tr.qt_misc_sync(), tr.actions_shortcut_key(val="Y")),
+        ]
+
+    def left_tray_html(self) -> str:
+        return self._left_tray_content()
+
+    def right_tray_html(self) -> str:
+        return self._right_tray_content()
 
     def draw(
         self,
@@ -290,6 +308,11 @@ class Toolbar:
         web_context: Any | None = None,
         link_handler: Callable[[str], Any] | None = None,
     ) -> None:
+        # fork: native top bar rendering
+        if self.mw.pm.native_toolbars() and self.mw.nativeTop is not None:
+            self._native = self.mw.nativeTop
+            self._native.render(self)
+            return
         web_context = web_context or TopToolbar(self)
         link_handler = link_handler or self._linkHandler
         self.web.set_bridge_command(link_handler, web_context)
@@ -307,6 +330,11 @@ class Toolbar:
         self.web.adjustHeightToFit()
 
     def redraw(self) -> None:
+        # fork: native top bar redraw
+        if self.mw.pm.native_toolbars() and self.mw.nativeTop is not None:
+            self._native = self.mw.nativeTop
+            self._native.redraw()
+            return
         self.set_sync_active(self.mw.media_syncer.is_syncing())
         self.update_sync_status()
         gui_hooks.top_toolbar_did_redraw(self)
@@ -419,12 +447,20 @@ class Toolbar:
 </a>"""
 
     def set_sync_active(self, active: bool) -> None:
+        # fork: native top bar
+        if self.mw.pm.native_toolbars() and self.mw.nativeTop is not None:
+            self.mw.nativeTop.set_sync_active(active)
+            return
         method = "add" if active else "remove"
         self.web.eval(
             f"document.getElementById('sync-spinner').classList.{method}('spin')"
         )
 
     def set_sync_status(self, status: SyncStatus) -> None:
+        # fork: native top bar
+        if self.mw.pm.native_toolbars() and self.mw.nativeTop is not None:
+            self.mw.nativeTop.set_sync_status(status)
+            return
         self.web.eval(f"updateSyncColor({status.required})")
 
     def update_sync_status(self) -> None:

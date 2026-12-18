@@ -42,6 +42,50 @@ class RenderData:
     current_deck_id: DeckId
     studied_today: str
     sched_upgrade_required: bool
+    # fork feature: estimated on-disk bytes per deck (cards + notes + revlog rows)
+    deck_sizes: dict[DeckId, int]
+
+
+def _human_size(num_bytes: int) -> str:
+    "fork: 0 B / 12 KB / 3.4 MB / 1.2 GB"
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    value = float(num_bytes)
+    for unit in ("KB", "MB", "GB"):
+        value /= 1024
+        if value < 1024:
+            return f"{value:.1f} {unit}"
+    return f"{value:.1f} TB"
+
+
+def _collect_deck_sizes(col: Collection) -> dict[DeckId, int]:
+    """fork: estimate each deck's share of the collection file.
+
+    SQLite shares pages between rows, so exact per-deck disk usage does not
+    exist; this sums the row text lengths of cards, notes (each note counted
+    once, attributed to its first card's deck) and revlog entries.
+    """
+    cards_sql = (
+        "SELECT did, SUM(LENGTH(ifnull(id||nid||did||ord||type||queue||due||ivl||"
+        "factor||reps||lapses||left||odue||odid||usn||flags||data,''))) "
+        "FROM cards GROUP BY did"
+    )
+    notes_sql = (
+        "SELECT did, SUM(len) FROM ("
+        "SELECT (SELECT did FROM cards WHERE nid = n.id LIMIT 1) AS did, "
+        "LENGTH(ifnull(n.id||n.guid||n.mid||n.mod||n.usn||n.tags||n.sfld||n.csum||n.flags||n.data,'')) AS len "
+        "FROM notes n) GROUP BY did"
+    )
+    revlog_sql = (
+        "SELECT c.did, SUM(LENGTH(ifnull(r.id||r.cid||r.usn||r.ease||r.ivl||"
+        "r.lastIvl||r.factor||r.time||r.type,''))) "
+        "FROM revlog r JOIN cards c ON r.cid = c.id GROUP BY c.did"
+    )
+    sizes: dict[DeckId, int] = {}
+    for sql in (cards_sql, notes_sql, revlog_sql):
+        for did, total in col.db.all(sql):
+            sizes[DeckId(did)] = sizes.get(DeckId(did), 0) + int(total or 0)
+    return sizes
 
 
 @dataclass
@@ -75,6 +119,9 @@ class DeckBrowser:
 
     def show(self) -> None:
         av_player.stop_and_clear_queue()
+        # fork: the native deck browser replaces the main webview page
+        if self.mw.pm.native_deck_browser():
+            self.mw.mainStack.setCurrentWidget(self.mw.deckBrowserNative)
         self.web.set_bridge_command(self._linkHandler, self)
         # redraw top bar for theme change
         self.mw.toolbar.redraw()
@@ -141,6 +188,21 @@ class DeckBrowser:
             lambda _: self.mw.onOverview()
         ).run_in_background(initiator=self)
 
+    def _select_deck(self, deck_id: DeckId) -> None:
+        set_current_deck(parent=self.mw, deck_id=deck_id).run_in_background()
+
+    def set_deck_collapsed(self, deck_id: DeckId, collapsed: bool) -> None:
+        """fork: the native tree reports explicit expand/collapse state."""
+        node = self.mw.col.decks.find_deck_in_tree(self._render_data.tree, deck_id)
+        if node:
+            node.collapsed = collapsed
+            set_deck_collapsed(
+                parent=self.mw,
+                deck_id=deck_id,
+                collapsed=collapsed,
+                scope=DeckCollapseScope.REVIEWER,
+            ).run_in_background(initiator=self)
+
     # HTML generation
     ##########################################################################
 
@@ -164,11 +226,12 @@ class DeckBrowser:
                     current_deck_id=col.decks.get_current_id(),
                     studied_today=col.studied_today(),
                     sched_upgrade_required=not col.v3_scheduler(),
+                    deck_sizes=_collect_deck_sizes(col),
                 )
 
             def success(output: RenderData) -> None:
                 self._render_data = output
-                self.__renderPage(None)
+                self._display_render_data()
 
             QueryOp(
                 parent=self.mw,
@@ -176,7 +239,17 @@ class DeckBrowser:
                 success=success,
             ).run_in_background()
         else:
+            # fork: the native tree already reflects expand/collapse locally
+            if self.mw.pm.native_deck_browser():
+                return
             self.web.evalWithCallback("window.pageYOffset", self.__renderPage)
+
+    def _display_render_data(self) -> None:
+        """fork: route the fetched render data to the native or HTML view."""
+        if self.mw.pm.native_deck_browser():
+            self.mw.deckBrowserNative.update_contents(self._render_data)
+            return
+        self.__renderPage(None)
 
     def __renderPage(self, offset: int | None) -> None:
         data = self._render_data
@@ -211,10 +284,11 @@ class DeckBrowser:
 
     def _renderDeckTree(self, top: DeckTreeNode) -> str:
         buf = """
-<tr><th colspan=5 align=start>{}</th>
+<tr><th colspan=6 align=start>{}</th>
 <th class=count>{}</th>
 <th class=count>{}</th>
 <th class=count>{}</th>
+<th class=count>大小</th>
 <th class=optscol></th></tr>""".format(
             tr.decks_deck(),
             tr.actions_new(),
@@ -245,9 +319,11 @@ class DeckBrowser:
             klass = "deck"
 
         buf = (
-            "<tr class='%s' id='%d' onclick='if(event.shiftKey) return pycmd(\"select:%d\")'>"
+            "<tr class='%s' id='%d' onclick='if(event.shiftKey) return pycmd(\"select:%d\");"
+            " if(event.target.closest(\"a\"))return; return pycmd(\"open:%d\")'>"
             % (
                 klass,
+                node.deck_id,
                 node.deck_id,
                 node.deck_id,
             )
@@ -266,7 +342,7 @@ class DeckBrowser:
             extraclass = ""
         buf += """
 
-        <td class=decktd colspan=5>%s%s<a class="deck %s"
+        <td class=decktd colspan=6>%s%s<a class="deck %s"
         href=# onclick="return pycmd('open:%d')">%s</a></td>""" % (
             indent(),
             collapse,
@@ -289,6 +365,9 @@ class DeckBrowser:
             learn,
             review,
         )
+        # fork: estimated deck size
+        size = _human_size(self._render_data.deck_sizes.get(node.deck_id, 0))
+        buf += f"<td align=end class=sizecol><span class=zero-count>{size}</span></td>"
         # options
         buf += (
             "<td align=center class=opts><a onclick='return pycmd(\"opts:%d\");'>"
@@ -301,7 +380,7 @@ class DeckBrowser:
         return buf
 
     def _topLevelDragRow(self) -> str:
-        return "<tr class='top-level-drag-row'><td colspan='6'>&nbsp;</td></tr>"
+        return "<tr class='top-level-drag-row'><td colspan='7'>&nbsp;</td></tr>"
 
     # Options
     ##########################################################################

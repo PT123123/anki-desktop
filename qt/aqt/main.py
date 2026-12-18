@@ -10,6 +10,7 @@ import os
 import re
 import signal
 import sys
+import time
 import traceback
 import weakref
 from argparse import Namespace
@@ -51,6 +52,7 @@ from anki.utils import (
 )
 from aqt import gui_hooks
 from aqt.addons import DownloadLogEntry, check_and_prompt_for_updates, show_log_to_user
+from aqt.autostart import update_autostart
 from aqt.debug_console import show_debug_console
 from aqt.flags import FlagManager
 from aqt.legacy import install_pylib_legacy
@@ -562,6 +564,23 @@ class AnkiQt(QMainWindow):
             )
 
         refresh_reviewer_on_day_rollover_change()
+        # fork: repair the autostart entry and honour tray residency once the
+        # profile (and its preferences) are available
+        update_autostart(self.pm.launch_at_startup())
+        if self.pm.close_to_tray():
+            self.setup_tray()
+        # fork: swap in the native toolbars for this profile (one-time)
+        if self.pm.native_toolbars() and self.nativeTop is None:
+            from aqt.toolbar_native import NativeBottomBar, NativeTopBar
+
+            self.nativeTop = NativeTopBar(self)
+            self.nativeBottom = NativeBottomBar(self)
+            self.mainLayout.replaceWidget(self.toolbarWeb, self.nativeTop)
+            self.mainLayout.replaceWidget(self.bottomWeb, self.nativeBottom)
+            self.toolbarWeb.hide()
+            self.bottomWeb.hide()
+            self.toolbarWeb = self.nativeTop  # type: ignore[assignment]
+            self.bottomWeb = self.nativeBottom  # type: ignore[assignment]
         gui_hooks.profile_did_open()
         self.maybe_auto_sync_on_open_close(_onsuccess)
 
@@ -777,6 +796,11 @@ class AnkiQt(QMainWindow):
         self.state = state
         gui_hooks.state_will_change(state, oldState)
         getattr(self, f"_{state}State", lambda *_: None)(oldState, *args)
+        # fork: route the main area between the webview and the native deck tree
+        if state == "deckBrowser" and self.pm.native_deck_browser():
+            self.mainStack.setCurrentWidget(self.deckBrowserNative)
+        else:
+            self.mainStack.setCurrentWidget(self.web)
         if state != "resetRequired":
             self.bottomWeb.adjustHeightToFit()
         gui_hooks.state_did_change(state, oldState)
@@ -973,9 +997,16 @@ title="{}" {}>{}</button>""".format(
         self.mainLayout.setContentsMargins(0, 0, 0, 0)
         self.mainLayout.setSpacing(0)
         self.mainLayout.addWidget(tweb)
-        self.mainLayout.addWidget(self.web)
+        # fork: the main area is a stack so the native deck browser can
+        # replace the webview page (deckBrowser state only)
+        self.mainStack = QStackedWidget()
+        self.mainStack.addWidget(self.web)
+        self.mainLayout.addWidget(self.mainStack)
         self.mainLayout.addWidget(sweb)
         self.form.centralwidget.setLayout(self.mainLayout)
+        # fork: native toolbars, swapped in at profile open when enabled
+        self.nativeTop = None
+        self.nativeBottom = None
 
         # force webengine processes to load before cwd is changed
         if is_win:
@@ -1071,8 +1102,13 @@ title="{}" {}>{}</button>""".format(
 
     def setupDeckBrowser(self) -> None:
         from aqt.deckbrowser import DeckBrowser
+        from aqt.deckbrowser_native import NativeDeckBrowser
 
         self.deckBrowser = DeckBrowser(self)
+        # fork: native deck browser page in the main stack
+        self.deckBrowserNative = NativeDeckBrowser(self)
+        self.deckBrowserNative.browser = self.deckBrowser
+        self.mainStack.addWidget(self.deckBrowserNative)
 
     def setupOverview(self) -> None:
         from aqt.overview import Overview
@@ -1106,6 +1142,9 @@ title="{}" {}>{}</button>""".format(
 
     def _sync_collection_and_media(self, after_sync: Callable[[], None]) -> None:
         "Caller should ensure auth available."
+        # fork: every sync attempt (manual or periodic) advances the periodic
+        # sync anchor, mirroring quire's retry cooldown
+        self._last_collection_sync = time.time()
 
         def on_collection_sync_finished() -> None:
             self.col.models._clear_cache()
@@ -1244,6 +1283,48 @@ title="{}" {}>{}</button>""".format(
         else:
             self.moveToState("overview")
 
+    # Tray residency (fork feature, quire-style: the app itself is the
+    # resident sync unit - closing the window hides it, only 退出 quits)
+    ##########################################################################
+
+    def setup_tray(self) -> None:
+        if self.tray is not None:
+            return
+        menu = QMenu()
+        menu.addAction("显示主窗口", self.show_from_tray)
+        menu.addAction("立即同步", self.on_sync_button_clicked)
+        menu.addSeparator()
+        menu.addAction("退出", self.unloadProfileAndExit)
+        icon = QIcon(QPixmap("icons:anki.png"))
+        tray = QSystemTrayIcon(icon, self)
+        tray.setToolTip("Anki")
+        tray.setContextMenu(menu)
+        tray.activated.connect(self.on_tray_activated)
+        tray.show()
+        self.tray = tray
+
+    def teardown_tray(self) -> None:
+        if self.tray is None:
+            return
+        self.tray.hide()
+        self.tray.deleteLater()
+        self.tray = None
+
+    def show_from_tray(self) -> None:
+        self.showNormal()
+        self.activateWindow()
+        self.raise_()
+
+    def on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            self.show_from_tray()
+
+    def on_close_to_tray_changed(self, enabled: bool) -> None:
+        if enabled:
+            self.setup_tray()
+        else:
+            self.teardown_tray()
+
     # App exit
     ##########################################################################
 
@@ -1253,6 +1334,10 @@ title="{}" {}>{}</button>""".format(
             # quit option
             self.profileDiag.close()
             event.accept()
+        elif self.pm.close_to_tray() and self.tray is not None:
+            # fork: hide to the tray and keep syncing; the tray menu's 退出 quits
+            event.ignore()
+            self.hide()
         else:
             # ignore the event for now, as we need time to clean up
             event.ignore()
@@ -1547,6 +1632,16 @@ title="{}" {}>{}</button>""".format(
             True,
             parent=self,
         )
+        # fork: check the periodic collection sync every minute; nothing is
+        # spawned for this - the resident app itself is the sync unit
+        self.tray: QSystemTrayIcon | None = None
+        self._last_collection_sync = time.time()
+        self.progress.timer(
+            60 * 1000,
+            self.on_periodic_collection_sync_timer,
+            True,
+            parent=self,
+        )
 
     def onRefreshTimer(self) -> None:
         if self.state == "deckBrowser":
@@ -1564,6 +1659,24 @@ title="{}" {}>{}</button>""".format(
                 return
             # media_syncer takes care of media syncing preference check
             self.media_syncer.start(True)
+
+    def on_periodic_collection_sync_timer(self) -> None:
+        """fork: unattended periodic collection sync while the app stays resident.
+
+        Quire-style: fixed interval, single attempt per interval (the anchor is
+        advanced by every sync attempt, so a failed sync retries after a full
+        interval instead of hammering the server), and the cheap
+        ``can_auto_sync`` gate before any real work.
+        """
+        minutes = self.pm.periodic_collection_sync_minutes()
+        if not minutes:
+            return
+        if time.time() - self._last_collection_sync < minutes * 60:
+            return
+        if self.state == "profileManager" or not self.can_auto_sync():
+            return
+        self._last_collection_sync = time.time()
+        self._sync_collection_and_media(self._refresh_after_sync)
 
     # Backups
     ##########################################################################
